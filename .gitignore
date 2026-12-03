@@ -34,4 +34,5 @@ Thumbs.db
 *.mov
 *.mp4
 local-recording
+reports/
 !.env.example

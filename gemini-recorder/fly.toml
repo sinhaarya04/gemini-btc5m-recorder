@@ -8,6 +8,7 @@ kill_timeout = "30s"
 
 [env]
   DATA_DIR = "/data"
+  CONTRACT_SERIES = "BTC05M,BTC15M"
   SUPABASE_BUCKET = "gemini-btc5m-raw"
   DISCOVERY_SECONDS = "15"
   ROTATE_SECONDS = "60"

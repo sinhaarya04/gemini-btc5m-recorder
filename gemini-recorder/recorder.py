@@ -1,4 +1,4 @@
-"""Public Gemini BTC05M recorder. Contains no order-entry or trading code."""
+"""Public Gemini BTC05M/BTC15M recorder. Contains no trading code."""
 from __future__ import annotations
 
 import asyncio
@@ -26,6 +26,30 @@ API = "https://api.gemini.com/v1/prediction-markets/events"
 WS = "wss://ws.gemini.com?snapshot=-1"
 LOG = logging.getLogger("recorder")
 TERMINAL = {"settled", "invalid"}
+VERSION = "1.1.0"
+SERIES_PREFIXES = {"BTC05M": "btc5m", "BTC15M": "btc15m"}
+
+
+def validate_series(series):
+    if series not in SERIES_PREFIXES:
+        raise ValueError(f"Unsupported contract series: {series!r}; use BTC05M or BTC15M")
+    return series
+
+
+def configured_series(value=None):
+    """Keep an unset environment backward compatible; reject empty/ambiguous input."""
+    if value is None:
+        value = os.getenv("CONTRACT_SERIES", "BTC05M")
+    series = tuple(validate_series(item.strip().upper()) for item in value.split(","))
+    if len(set(series)) != len(series):
+        raise ValueError("CONTRACT_SERIES contains duplicate series")
+    return series
+
+
+def recording_root(root, series):
+    validate_series(series)
+    # Existing five-minute spool, catalog, lock and status paths must not move.
+    return Path(root) if series == "BTC05M" else Path(root) / "btc15m"
 
 
 def utc_now():
@@ -130,7 +154,9 @@ def compress_pending(path):
 
 
 class Storage:
-    def __init__(self):
+    def __init__(self, series="BTC05M"):
+        self.series = validate_series(series)
+        self.prefix = SERIES_PREFIXES[self.series]
         self.url = os.getenv("SUPABASE_URL", "").rstrip("/")
         self.key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
         self.bucket = os.getenv("SUPABASE_BUCKET", "gemini-btc5m-raw")
@@ -146,7 +172,7 @@ class Storage:
     async def upload(self, client, path):
         # Unique immutable names make retry after timeout safe.
         date = path.name[:8]
-        key = f"btc5m/{date[:4]}-{date[4:6]}-{date[6:8]}/{path.name}"
+        key = f"{self.prefix}/{date[:4]}-{date[4:6]}-{date[6:8]}/{path.name}"
         url = self.url + "/storage/v1/object/" + quote(self.bucket) + "/" + key
         data = await asyncio.to_thread(path.read_bytes)
         response = await client.post(url, content=data, headers={
@@ -202,11 +228,12 @@ def message_kind(message):
 
 
 class Recorder:
-    def __init__(self, root):
+    def __init__(self, root, series="BTC05M"):
+        self.series = validate_series(series)
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.spool = Spool(self.root / "spool", float(os.getenv("ROTATE_SECONDS", "60")))
-        self.storage = Storage()
+        self.storage = Storage(self.series)
         self.db = sqlite3.connect(self.root / "catalog.sqlite")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("""CREATE TABLE IF NOT EXISTS events (
@@ -224,6 +251,7 @@ class Recorder:
         self.settled = 0
         self.last_error = None
         self.terms_saved = set()
+        self.stream_failures = asyncio.Queue()
 
     def error(self, operation, exc):
         # Never print HTTP request headers or environment variables.
@@ -232,7 +260,7 @@ class Recorder:
         if isinstance(exc, httpx.HTTPStatusError):
             detail += ": HTTP " + str(exc.response.status_code)
         self.last_error = {"time": utc_now(), "operation": operation, "type": detail}
-        LOG.warning("operation=%s error=%s", operation, detail)
+        LOG.warning("series=%s operation=%s error=%s", self.series, operation, detail)
         self.spool.write("collector_error", self.last_error)
 
     async def pause(self, seconds):
@@ -241,7 +269,9 @@ class Recorder:
 
     def save_event(self, event, source):
         ticker = event["ticker"]
-        if not ticker.upper().startswith("BTC05M"):
+        if not ticker.upper().startswith(self.series):
+            return
+        if event.get("series", self.series).upper() != self.series:
             return
         terminal = event.get("status", "").lower() in TERMINAL
         old = self.db.execute("SELECT terminal FROM events WHERE ticker=?", (ticker,)).fetchone()
@@ -281,7 +311,7 @@ class Recorder:
             response.raise_for_status()
             body = response.json()
             page = body["data"]
-            events.extend(e for e in page if e.get("series", "").upper() == "BTC05M")
+            events.extend(e for e in page if e.get("series", "").upper() == self.series)
             offset += len(page)
             if not page or offset >= body["pagination"]["total"]:
                 break
@@ -311,6 +341,7 @@ class Recorder:
         for key, subscriptions in wanted.items():
             if key not in self.streams or self.streams[key].done():
                 self.streams[key] = asyncio.create_task(self.stream(key, subscriptions), name=key)
+                self.streams[key].add_done_callback(self.stream_finished)
         self.last_discovery = utc_now()
 
     async def settle_pending(self, client):
@@ -361,7 +392,7 @@ class Recorder:
                                 raise RuntimeError("Subscription rejected")
                             self.connections[key]["acknowledged"] = True
                             continue
-                        if kind == "contractStatus" and "btc05m" not in message.get("s", "").lower():
+                        if kind == "contractStatus" and not self.accepts_contract_status(message):
                             continue
                         if kind == "depthUpdate":
                             try:
@@ -392,6 +423,20 @@ class Recorder:
                 self.connections[key] = {"connected": False, "connection_id": connection_id}
                 await self.pause(delay + random.random())
                 delay = min(delay * 2, 30)
+
+    def accepts_contract_status(self, message):
+        # Gemini instrument symbols use GEMI-BTC15M2610120730-UP, for example.
+        return message.get("s", "").upper().startswith("GEMI-" + self.series)
+
+    def stream_finished(self, task):
+        if task.cancelled() or self.stop.is_set():
+            return
+        failure = task.exception() or RuntimeError("Recorder stream stopped unexpectedly")
+        self.stream_failures.put_nowait(failure)
+
+    async def stream_failure_loop(self):
+        # Reconnectable errors stay inside stream(); an escaped error is fatal.
+        raise await self.stream_failures.get()
 
     async def metadata_loop(self):
         async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
@@ -424,7 +469,9 @@ class Recorder:
         files = list(self.spool.root.iterdir())
         pending = self.db.execute("SELECT count(*) FROM events WHERE terminal=0 AND expiry<?", (time.time(),)).fetchone()[0]
         return {
-            "mode": "public_data_only", "started_at": self.started_at, "updated_at": utc_now(),
+            "mode": "public_data_only", "version": VERSION, "series": self.series,
+            "archive_prefix": self.storage.prefix,
+            "started_at": self.started_at, "updated_at": utc_now(),
             "session_id": self.spool.session, "last_discovery": self.last_discovery,
             "last_reference_price": self.last_reference, "records": self.spool.total,
             "counts": dict(self.spool.counts), "connections": self.connections,
@@ -442,18 +489,21 @@ class Recorder:
             status = self.status()
             atomic_json(self.root / "status.json", status)
             self.spool.write("collector_status", status)
-            LOG.info("records=%d uploads=%d streams=%d gaps=%d pending_settlements=%d",
-                     status["records"], status["uploaded_files"], len(self.streams), self.gaps,
+            LOG.info("series=%s records=%d uploads=%d streams=%d gaps=%d pending_settlements=%d",
+                     self.series, status["records"], status["uploaded_files"], len(self.streams), self.gaps,
                      status["pending_settlements"])
             await self.pause(30)
 
     async def run(self):
         self.spool.write("collector_start", {
-            "version": "1.0.0", "storage_enabled": self.storage.enabled,
+            "version": VERSION, "series": self.series, "archive_prefix": self.storage.prefix,
+            "storage_enabled": self.storage.enabled,
             "recovered_files": self.spool.recovered, "discarded_partial_bytes": self.spool.truncated_bytes,
             "timestamps": "receive times in ns; raw exchange E preserved (units vary by stream)",
         })
-        tasks = [asyncio.create_task(fn()) for fn in (self.metadata_loop, self.upload_loop, self.health_loop)]
+        tasks = [asyncio.create_task(fn(), name=f"{self.series}:{fn.__name__}")
+                 for fn in (self.metadata_loop, self.upload_loop, self.health_loop,
+                            self.stream_failure_loop)]
         stopper = asyncio.create_task(self.stop.wait())
         try:
             finished, _ = await asyncio.wait([*tasks, stopper], return_when=asyncio.FIRST_COMPLETED)
@@ -461,7 +511,8 @@ class Recorder:
             for task in finished:
                 if task is not stopper:
                     task.result()
-                    raise RuntimeError("Recorder worker stopped unexpectedly")
+                    if not self.stop.is_set():
+                        raise RuntimeError("Recorder worker stopped unexpectedly")
         finally:
             self.stop.set()
             stopper.cancel()
@@ -474,17 +525,51 @@ class Recorder:
             self.db.close()
 
 
+async def run_recorders(recorders):
+    """A failed horizon stops its peers and fails the process for Fly to restart."""
+    tasks = [asyncio.create_task(recorder.run(), name=recorder.series) for recorder in recorders]
+    try:
+        finished, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in finished:
+            task.result()
+        if not all(recorder.stop.is_set() for recorder in recorders):
+            raise RuntimeError("Recorder stopped unexpectedly")
+    finally:
+        for recorder in recorders:
+            recorder.stop.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    # A peer can fail while another recorder completes a normal signal shutdown.
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+
+
 async def main():
     import fcntl
     root = Path(os.getenv("DATA_DIR", "data"))
-    root.mkdir(parents=True, exist_ok=True)
-    lock = (root / "recorder.lock").open("a")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    recorder = Recorder(root)
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, recorder.stop.set)
-    await recorder.run()
+    series = configured_series()
+    with contextlib.ExitStack() as locks:
+        # Acquire every lock before opening a catalog or recovering any spool.
+        roots = [recording_root(root, item) for item in series]
+        for directory in roots:
+            directory.mkdir(parents=True, exist_ok=True)
+            lock = locks.enter_context((directory / "recorder.lock").open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        recorders = [Recorder(directory, item) for directory, item in zip(roots, series)]
+        loop = asyncio.get_running_loop()
+
+        def stop_all():
+            for recorder in recorders:
+                recorder.stop.set()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, stop_all)
+        try:
+            LOG.info("version=%s series=%s", VERSION, ",".join(series))
+            await run_recorders(recorders)
+        finally:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.remove_signal_handler(sig)
 
 
 if __name__ == "__main__":
